@@ -7,6 +7,7 @@ helpers.env
 AGENTS.md
 music_data.env
 sync_one_playcount.env
+/logs/
 instructions_accessing_spotify_data.txt
 
 #opencommit

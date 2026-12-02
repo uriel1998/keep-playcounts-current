@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Follow MPRIS track changes and keep a read-only snapshot of each player.
+
+set -uo pipefail
+umask 077
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+config_file="$script_dir/sync_one_playcount.env"
+[[ -f "$config_file" ]] || die "Missing $config_file"
+# shellcheck source=sync_one_playcount.env.example
+source "$config_file"
+: "${MPD_HOST:=localhost}"
+: "${NOTRACK:=}"
+[[ -n "${MUSIC_DIR:-}" ]] || die 'MUSIC_DIR is not set'
+music_dir=$(realpath -e -- "$MUSIC_DIR") || die 'MUSIC_DIR does not exist'
+[[ -d "$music_dir" ]] || die 'MUSIC_DIR is not a directory'
+
+for command_name in playerctl python3 realpath mktemp cut; do
+    command -v "$command_name" >/dev/null 2>&1 || die "Required command missing: $command_name"
+done
+[[ -f "$script_dir/sync_one_playcount.sh" ]] || die 'sync_one_playcount.sh is missing'
+
+logs_dir="$script_dir/logs"
+mkdir -p -- "$logs_dir" || die 'Could not create logs directory'
+
+# NOTRACK is a comma-separated list of case-insensitive glob fragments.
+# Surrounding * makes a bare name match instance names as well.
+IFS=, read -r -a excluded_patterns <<< "$NOTRACK"
+ignored_player() {
+    local player=${1,,} pattern
+    for pattern in "${excluded_patterns[@]}"; do
+        pattern=${pattern//[[:space:]]/}
+        [[ -n "$pattern" ]] || continue
+        pattern=${pattern,,}
+        [[ "$player" == *${pattern}* ]] && return 0
+    done
+    return 1
+}
+
+metadata_value() {
+    playerctl --player="$1" metadata --format "$2" 2>/dev/null || true
+}
+
+# Only local file URLs become paths. Python's URL parser handles percent-encoded
+# spaces and non-ASCII filenames without interpreting shell escapes.
+file_from_url() {
+    python3 -c '
+import sys
+from urllib.parse import urlsplit, unquote
+url = urlsplit(sys.argv[1])
+if url.scheme == "file" and url.netloc in ("", "localhost"):
+    sys.stdout.write(unquote(url.path))
+' "$1"
+}
+
+clean_field() {
+    local value=$1
+    value=${value//$'\t'/ }
+    value=${value//$'\n'/ }
+    value=${value//$'\r'/ }
+    value=${value//$'\x1f'/ }
+    printf '%s' "$value"
+}
+
+# Atomic rename prevents readers from seeing half-written TSV records.
+write_record() {
+    local destination=$1 tmp
+    shift
+    tmp=$(mktemp "$logs_dir/.record.XXXXXX") || return 1
+    if ! printf '%s\t%s\t%s\t%s\t%s\t%s' "${@:1:6}" > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    shift 6
+    if (( $# > 0 )); then
+        printf '\t%s\t%s' "$1" "$2" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
+    fi
+    printf '\n' >> "$tmp" || { rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$destination"
+}
+
+skip_mpd=()
+if ! command -v mpc >/dev/null 2>&1 ||
+   ! mpc --host "$MPD_HOST" version >/dev/null 2>&1; then
+    skip_mpd=(--skip-mpd)
+fi
+
+# Player name, status, track ID, and URL are safe to frame with ASCII unit
+# separators. URL changes can arrive after a track ID, so include both in the
+# followed format. Artist and album fields are queried after the event.
+separator=$'\x1f'
+follow_format="{{playerName}}${separator}{{status}}${separator}{{mpris:trackid}}${separator}{{xesam:url}}"
+playerctl --all-players --follow metadata --format "$follow_format" |
+while IFS="$separator" read -r player status track_id uri; do
+    [[ "$status" == Playing && -n "$track_id" ]] || continue
+    [[ "$player" =~ ^[A-Za-z0-9_.-]+$ && "$player" != . &&
+       "$player" != .. && "$player" != nowplaying ]] || continue
+    ignored_player "$player" && continue
+
+    uri=$(clean_field "$uri")
+    state_file="$logs_dir/$player"
+    if [[ -f "$state_file" ]]; then
+        previous_key=$(cut -f7,8 -- "$state_file")
+        [[ "$previous_key" == "$track_id"$'\t'"$uri" ]] && continue
+    fi
+
+    artist=$(clean_field "$(metadata_value "$player" '{{xesam:artist}}')")
+    album_artist=$(clean_field "$(metadata_value "$player" '{{xesam:albumArtist}}')")
+    title=$(clean_field "$(metadata_value "$player" '{{xesam:title}}')")
+    album=$(clean_field "$(metadata_value "$player" '{{xesam:album}}')")
+    filepath=$(file_from_url "$uri") || filepath=''
+    if [[ -n "$filepath" ]]; then
+        filepath=$(realpath -e -- "$filepath" 2>/dev/null) || filepath=''
+    fi
+    filepath=$(clean_field "$filepath")
+
+    highest=''
+    if [[ "$filepath" == "$music_dir/"* && "${filepath,,}" == *.mp3 ]]; then
+        if report=$(bash "$script_dir/sync_one_playcount.sh" --report-only \
+            "${skip_mpd[@]}" -- "$filepath" 2>&1); then
+            while IFS= read -r line; do
+                if [[ "$line" =~ ^Highest:\ ([0-9]+)\ \(from\  ]]; then
+                    highest=${BASH_REMATCH[1]}
+                    break
+                fi
+            done <<< "$report"
+        else
+            warn "Could not read playcounts for $player"
+        fi
+    fi
+
+    # Metadata queries and Last.fm lookups can take time. Do not let an older
+    # queued event overwrite nowplaying after this player has changed tracks.
+    current_state=$(metadata_value "$player" \
+        "{{status}}${separator}{{mpris:trackid}}${separator}{{xesam:url}}")
+    [[ "$current_state" == "${status}${separator}${track_id}${separator}${uri}" ]] || continue
+
+    # The first six columns are identical in both files. State files append
+    # track ID and source URL for persistent duplicate detection.
+    fields=("$artist" "$album_artist" "$title" "$album" "$highest" "$filepath")
+    write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
+        { warn "Could not update $state_file"; continue; }
+    write_record "$logs_dir/nowplaying" "${fields[@]}" ||
+        warn 'Could not update logs/nowplaying'
+done

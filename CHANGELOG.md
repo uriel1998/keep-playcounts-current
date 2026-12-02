@@ -7,6 +7,8 @@ repository state.
 
 ### Added
 
+- MPRIS watcher that records each player's latest track and a shared
+  `logs/nowplaying` snapshot, with wildcard exclusions from `NOTRACK`.
 - Standalone Bash script to compare MPD `playCount` stickers, MP3
   `FMPS_PLAYCOUNT` and `PLAYCOUNT` tags, and Last.fm user playcounts. It writes
   the highest valid count to local destinations after confirmation or with
