@@ -11,12 +11,12 @@ Usage: sync_one_playcount.sh [-a|--auto] [--skip-lastfm] [--skip-mpd] [MP3 filen
        sync_one_playcount.sh -h|--help
 
 Compare playcounts for one MP3 in MPD's playCount sticker, the MP3's
-FMPS_PLAYCOUNT and PLAYCOUNT ID3 tags, and Last.fm. Show each value and
-the highest. Last.fm is read only.
+FMPS_PLAYCOUNT and PLAYCOUNT ID3 tags, and Last.fm. Skipped sources are
+excluded. Show each available value and the highest. Last.fm is read only.
 
 Options:
-  -a, --auto   Write the highest count to the MPD sticker and both MP3 tags
-               without asking. If no count exists, nothing is written.
+  -a, --auto   Write the highest count to both MP3 tags and, unless skipped,
+               the MPD sticker without asking. If no count exists, nothing is written.
   -d, --dir DIR  Process MP3 files recursively in a directory under MUSIC_DIR.
   -A, --all    Process every MP3 listed in the MPD library.
   -j, --jobs N  Run up to N songs concurrently in bulk mode. By default,
