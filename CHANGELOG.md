@@ -1,0 +1,25 @@
+# Changelog
+
+This project has not tagged a release yet. Changes below describe the current
+repository state.
+
+## Unreleased
+
+### Added
+
+- Standalone Bash script to compare MPD `playCount` stickers, MP3
+  `FMPS_PLAYCOUNT` and `PLAYCOUNT` tags, and Last.fm user playcounts. It writes
+  the highest valid count to local destinations after confirmation or with
+  `--auto`; Last.fm remains read only.
+- Single file, recursive `--dir`, and MPD library `--all` selection. Bulk runs
+  support parallel workers with `--jobs` and one confirmation for the run.
+- `--skip-lastfm` for local only operation and `--skip-mpd` for explicit files
+  or directory scans without MPD.
+- An example configuration file and a README covering setup and MPD-free use.
+
+### Changed
+
+- Bulk writes check MPD connectivity before changing files when MPD is in use.
+  Worker failures are reported while the remaining songs continue.
+- Command requirements depend on the selected modes, so MPD and Last.fm tools
+  are only required when those sources are enabled.
