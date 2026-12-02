@@ -4,6 +4,7 @@ spotify_data/
 notes.txt
 plan.txt
 helpers.env
+AGENTS.md
 music_data.env
 sync_one_playcount.env
 instructions_accessing_spotify_data.txt

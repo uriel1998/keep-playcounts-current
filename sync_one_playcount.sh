@@ -6,8 +6,8 @@ set -uo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: sync_one_playcount.sh [-a|--auto] [--skip-lastfm] [MP3 filename or path]
-       sync_one_playcount.sh [-a|--auto] [-j N] [-d DIR | -A] [--skip-lastfm]
+Usage: sync_one_playcount.sh [-a|--auto] [--skip-lastfm] [--skip-mpd] [MP3 filename or path]
+       sync_one_playcount.sh [-a|--auto] [-j N] [-d DIR | -A] [--skip-lastfm] [--skip-mpd]
        sync_one_playcount.sh -h|--help
 
 Compare playcounts for one MP3 in MPD's playCount sticker, the MP3's
@@ -17,11 +17,13 @@ the highest. Last.fm is read only.
 Options:
   -a, --auto   Write the highest count to the MPD sticker and both MP3 tags
                without asking. If no count exists, nothing is written.
-  -d, --dir    Process MP3 files recursively in a directory under MUSIC_DIR.
+  -d, --dir DIR  Process MP3 files recursively in a directory under MUSIC_DIR.
   -A, --all    Process every MP3 listed in the MPD library.
   -j, --jobs N  Run up to N songs concurrently in bulk mode. By default,
                 use the available core count, capped at 8.
   --skip-lastfm  Do not call the Last.fm API. Useful for offline bulk runs.
+  --skip-mpd  Do not read or write MPD stickers or contact MPD. Requires an
+              explicit MP3 file or --dir; cannot be combined with --all.
   -h, --help   Show this help and exit.
 
 With no filename, use the currently playing MPD song. A relative filename
@@ -36,13 +38,16 @@ sync_one_playcount.env.example and set MUSIC_DIR, MPD_HOST,
 LASTFM_API_KEY, and LASTFMUSERNAME. Keep the script and env file
 together when moving them to another directory.
 
-Required commands: mpc, mid3v2, exiftool, jq, curl, and realpath.
+Required commands: mid3v2 and realpath; MPD modes also require mpc.
+Directory mode also uses find.
+Last.fm lookups also require exiftool, jq, and curl.
 
 Examples:
   sync_one_playcount.sh
   sync_one_playcount.sh 'Artist/Album/song.mp3'
   sync_one_playcount.sh --auto 'Artist/Album/song.mp3'
   sync_one_playcount.sh --dir 'Artist/Album' --auto
+  sync_one_playcount.sh --skip-mpd --dir 'Artist/Album' --auto
   sync_one_playcount.sh --all --skip-lastfm --jobs 4
 EOF
 }
@@ -50,9 +55,13 @@ EOF
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
 
+# Parse selectors before loading configuration so --help works even when the
+# env file has not been installed. --auto controls writes; --report-only is the
+# internal flag used by workers after a bulk default-No decision.
 auto_sync=false
 report_only=false
 skip_lastfm=false
+skip_mpd=false
 requested_file=''
 requested_dir=''
 selection_mode=single
@@ -63,6 +72,7 @@ while (( $# > 0 )); do
         -a|--auto) auto_sync=true ;;
         --report-only) report_only=true ;;
         --skip-lastfm) skip_lastfm=true ;;
+        --skip-mpd) skip_mpd=true ;;
         -A|--all)
             [[ "$selection_mode" == single ]] || die '--all and --dir cannot be combined'
             selection_mode=all
@@ -102,10 +112,26 @@ done
 if [[ "$selection_mode" != single && -n "$requested_file" ]]; then
     die 'A filename cannot be combined with --dir or --all'
 fi
+if [[ "$skip_mpd" == true ]]; then
+    [[ "$selection_mode" != all ]] || die '--all requires MPD and cannot be combined with --skip-mpd'
+    [[ "$selection_mode" != single || -n "$requested_file" ]] ||
+        die '--skip-mpd requires an explicit MP3 file or --dir'
+fi
+if [[ "$auto_sync" == true && "$report_only" == true ]]; then
+    die '--auto and --report-only cannot be combined'
+fi
 if [[ -n "$jobs_override" && ! "$jobs_override" =~ ^[1-9][0-9]*$ ]]; then
     die '--jobs requires a positive integer'
 fi
+if [[ -n "$jobs_override" && ${#jobs_override} -gt 3 ]]; then
+    die '--jobs must be 999 or less'
+fi
+if [[ -n "$jobs_override" && "$selection_mode" == single ]]; then
+    die '--jobs is only valid with --dir or --all'
+fi
 
+# Resolve the env file relative to this script, not the caller's current
+# directory. This is what allows the script and env file to move together.
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 config_file="$script_dir/sync_one_playcount.env"
 [[ -f "$config_file" ]] || die "Missing $config_file (copy sync_one_playcount.env.example and configure it)"
@@ -115,9 +141,20 @@ source "$config_file"
 : "${LASTFM_API_KEY:=}"
 : "${LASTFMUSERNAME:=}"
 
-for command_name in mpc mid3v2 exiftool jq curl realpath; do
+for command_name in mid3v2 realpath; do
     command -v "$command_name" >/dev/null 2>&1 || die "Required command missing: $command_name"
 done
+if [[ "$skip_mpd" == false ]]; then
+    command -v mpc >/dev/null 2>&1 || die 'Required command missing: mpc'
+fi
+if [[ "$selection_mode" == directory ]]; then
+    command -v find >/dev/null 2>&1 || die 'Required command missing: find'
+fi
+if [[ "$skip_lastfm" == false && -n "$LASTFM_API_KEY" && -n "$LASTFMUSERNAME" ]]; then
+    for command_name in exiftool jq curl; do
+        command -v "$command_name" >/dev/null 2>&1 || die "Required command missing: $command_name"
+    done
+fi
 [[ -n "${MUSIC_DIR:-}" ]] || die "MUSIC_DIR is not set in $config_file"
 music_dir=$(realpath -e -- "$MUSIC_DIR") || die "Music directory does not exist: $MUSIC_DIR"
 
@@ -178,6 +215,15 @@ run_bulk() {
         esac
     fi
     [[ "$skip_lastfm" == false ]] || worker_options+=(--skip-lastfm)
+    [[ "$skip_mpd" == false ]] || worker_options+=(--skip-mpd)
+
+    # A bulk write should not alter thousands of MP3s when MPD is already
+    # unreachable. Check connectivity before launching workers; a connection
+    # lost later is still reported per song as a partial failure.
+    if [[ "$skip_mpd" == false && " ${worker_options[*]} " == *' --auto '* ]]; then
+        mpc --host "$MPD_HOST" version >/dev/null 2>&1 ||
+            die 'MPD is unavailable; no bulk writes were started'
+    fi
 
     # More CPU cores permit more concurrent songs, but the default cap avoids
     # overwhelming MPD, the Last.fm API, and storage with 100+ workers.
@@ -240,6 +286,8 @@ if [[ -z "$requested_file" ]]; then
     [[ -n "$requested_file" ]] || die "MPD is not currently playing a song"
 fi
 
+# MPD sticker commands require a URI relative to MUSIC_DIR. Canonicalizing
+# paths first prevents paths outside the music root from being passed to MPD.
 if [[ "$requested_file" = /* ]]; then
     full_file=$(realpath -e -- "$requested_file") || die "File not found: $requested_file"
 elif [[ -f "$music_dir/$requested_file" ]]; then
@@ -250,13 +298,15 @@ fi
 [[ -f "$full_file" ]] || die "Not a file: $full_file"
 [[ "${full_file,,}" == *.mp3 ]] || die "This script supports MP3 files only: $full_file"
 [[ "$full_file" == "$music_dir/"* ]] ||
-    die "File must be inside MUSIC_DIR so MPD can identify its sticker: $full_file"
+    die "File must be inside MUSIC_DIR: $full_file"
 mpd_file=${full_file#"$music_dir/"}
 
 valid_count() {
+    # Bash arithmetic is signed; a small bound also excludes corrupt metadata.
     [[ "$1" =~ ^[0-9]+$ && ${#1} -le 18 ]]
 }
 show_count() {
+    # Missing and zero are distinct: an explicit zero is a known count.
     local label=$1 value=$2
     if [[ -n "$value" ]]; then
         printf '%-22s %s\n' "$label:" "$value"
@@ -268,9 +318,11 @@ show_count() {
 # MPD owns its sticker database; ask MPD rather than reading its on-disk file.
 # A missing sticker is an empty source, not zero: another source may still win.
 sticker_playcount=''
-sticker_reply=$(mpc --host "$MPD_HOST" sticker "$mpd_file" get playCount 2>/dev/null) || sticker_reply=''
-if [[ "$sticker_reply" == *=* ]]; then
-    sticker_playcount=${sticker_reply##*=}
+if [[ "$skip_mpd" == false ]]; then
+    sticker_reply=$(mpc --host "$MPD_HOST" sticker "$mpd_file" get playCount 2>/dev/null) || sticker_reply=''
+    if [[ "$sticker_reply" == *=* ]]; then
+        sticker_playcount=${sticker_reply##*=}
+    fi
 fi
 
 # mid3v2 displays user-defined ID3 text frames as TXXX=NAME=VALUE. Read the
@@ -296,6 +348,8 @@ lastfm_playcount=''
 lastfm_lookup() {
     local key=$1 value=$2 response candidate
     [[ -n "$value" ]] || return 1
+    # curl encodes artist/title/MBID values, including spaces and punctuation.
+    # A failed request leaves this source empty so local counts still work.
     local request=(
         --fail --silent --max-time 15 --get
         --data-urlencode 'method=track.getInfo'
@@ -327,6 +381,8 @@ elif [[ -n "$LASTFM_API_KEY" && -n "$LASTFMUSERNAME" ]]; then
     title=''
     mbid_track=''
     mbid_release_track=''
+    # MusicBrainz IDs are tried first, matching the older fetch_lastfm.sh
+    # lookup order. Artist/title comes from file tags, with MPD as fallback.
     file_json=$(exiftool -json -s -- "$full_file" 2>/dev/null) || file_json=''
     if [[ -n "$file_json" ]]; then
         track_fields=$(jq -r '.[0] | to_entries | map({key:(.key | ascii_downcase | gsub("[^a-z0-9]"; "")), value:.value}) | from_entries | [.artist // "", .band // .albumartist // "", .title // "", .musicbrainzworkid // .musicbrainztrackid // "", .musicbrainzreleasetrackid // ""] | .[]' <<< "$file_json" 2>/dev/null) || track_fields=''
@@ -337,7 +393,7 @@ elif [[ -n "$LASTFM_API_KEY" && -n "$LASTFMUSERNAME" ]]; then
         mbid_track=${fields[3]:-}
         mbid_release_track=${fields[4]:-}
     fi
-    if [[ -z "$artist" || -z "$title" ]]; then
+    if [[ "$skip_mpd" == false && ( -z "$artist" || -z "$title" ) ]]; then
         mpd_metadata=$(mpc --host "$MPD_HOST" --format '%artist%§%albumartist%§%title%' \
             find filename "$mpd_file" 2>/dev/null) || mpd_metadata=''
         if [[ -n "$mpd_metadata" ]]; then
@@ -366,8 +422,16 @@ for count_name in sticker_playcount mp3_FMPS_playcount mp3_playcount lastfm_play
     fi
 done
 
-printf 'File: %s\nMPD path: %s\n\n' "$full_file" "$mpd_file"
-show_count 'MPD sticker playCount' "$sticker_playcount"
+printf 'File: %s\n' "$full_file"
+if [[ "$skip_mpd" == false ]]; then
+    printf 'MPD path: %s\n' "$mpd_file"
+fi
+printf '\n'
+if [[ "$skip_mpd" == true ]]; then
+    printf '%-22s %s\n' 'MPD sticker playCount:' '(skipped)'
+else
+    show_count 'MPD sticker playCount' "$sticker_playcount"
+fi
 show_count 'MP3 FMPS_PLAYCOUNT' "$mp3_FMPS_playcount"
 show_count 'MP3 PLAYCOUNT' "$mp3_playcount"
 show_count 'Last.fm user playcount' "$lastfm_playcount"
@@ -387,6 +451,8 @@ for source in sticker_playcount mp3_FMPS_playcount mp3_playcount lastfm_playcoun
 done
 
 if [[ -z "$highest" ]]; then
+    # No known value means there is nothing safe to propagate. In particular,
+    # do not fabricate a zero and overwrite any destination with it.
     printf '\nHighest: none found; nothing to synchronize.\n'
     exit 0
 fi
@@ -400,7 +466,11 @@ elif [[ "$auto_sync" == true ]]; then
     printf 'Auto mode: synchronizing to %s.\n' "$highest"
 else
     answer=''
-    read -r -p "Write $highest to MPD playCount and both MP3 tags? [y/N] " answer || true
+    if [[ "$skip_mpd" == true ]]; then
+        read -r -p "Write $highest to both MP3 tags? [y/N] " answer || true
+    else
+        read -r -p "Write $highest to MPD playCount and both MP3 tags? [y/N] " answer || true
+    fi
     case "$answer" in
         y|Y|yes|YES|Yes) ;;
         *) printf 'No changes made.\n'; exit 0 ;;
@@ -410,12 +480,15 @@ fi
 failed=0
 # Write both destinations independently. If one write fails, continue with
 # the other, report the partial failure, and return a nonzero exit status.
-if ! mpc --host "$MPD_HOST" sticker "$mpd_file" set playCount "$highest" >/dev/null; then
-    warn "Could not update MPD playCount sticker"
-    failed=1
-else
-    sticker_playcount=$highest
-    printf 'Updated MPD sticker playCount: %s\n' "$sticker_playcount"
+# mid3v2 replaces both TXXX frames in one call, avoiding a half-updated file.
+if [[ "$skip_mpd" == false ]]; then
+    if ! mpc --host "$MPD_HOST" sticker "$mpd_file" set playCount "$highest" >/dev/null; then
+        warn "Could not update MPD playCount sticker"
+        failed=1
+    else
+        sticker_playcount=$highest
+        printf 'Updated MPD sticker playCount: %s\n' "$sticker_playcount"
+    fi
 fi
 if ! mid3v2 --TXXX "FMPS_PLAYCOUNT:$highest" --TXXX "PLAYCOUNT:$highest" "$full_file"; then
     warn "Could not update MP3 playcount tags"
