@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Follow MPRIS track changes and keep a read-only snapshot of each player.
+# Follow MPRIS track changes, synchronize counts, and keep per-player snapshots.
 
 set -uo pipefail
 umask 077
@@ -75,9 +75,10 @@ write_record() {
         return 1
     fi
     shift 6
-    if (( $# > 0 )); then
-        printf '\t%s\t%s' "$1" "$2" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
-    fi
+    while (( $# > 0 )); do
+        printf '\t%s' "$1" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
+        shift
+    done
     printf '\n' >> "$tmp" || { rm -f -- "$tmp"; return 1; }
     mv -f -- "$tmp" "$destination"
 }
@@ -117,8 +118,39 @@ while IFS="$separator" read -r player status track_id uri; do
     fi
     filepath=$(clean_field "$filepath")
 
+    # Metadata queries can take time. Do not let an older
+    # queued event overwrite nowplaying after this player has changed tracks.
+    current_state=$(metadata_value "$player" \
+        "{{status}}${separator}{{mpris:trackid}}${separator}{{xesam:url}}")
+    [[ "$current_state" == "${status}${separator}${track_id}${separator}${uri}" ]] || continue
+
+    # The first six columns are identical in both files. State files append
+    # track ID and source URL for persistent duplicate detection.
+    fields=("$artist" "$album_artist" "$title" "$album" '' "$filepath")
+    write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
+        { warn "Could not update $state_file"; continue; }
+    write_record "$logs_dir/nowplaying" "${fields[@]}" "$player" ||
+        { warn 'Could not update logs/nowplaying'; continue; }
+
+    [[ "$filepath" == "$music_dir/"* && "${filepath,,}" == *.mp3 ]] || continue
+    sync_output=$(bash "$script_dir/sync_one_playcount.sh" --increment --auto \
+        "${skip_mpd[@]}" -- "$filepath" 2>&1)
+    sync_status=$?
     highest=''
-    if [[ "$filepath" == "$music_dir/"* && "${filepath,,}" == *.mp3 ]]; then
+    target=''
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^Highest:\ ([0-9]+)\ \(from\  ]]; then
+            highest=${BASH_REMATCH[1]}
+        elif [[ "$line" =~ ^Auto\ mode:\ synchronizing\ to\ ([0-9]+)\. ]]; then
+            target=${BASH_REMATCH[1]}
+        fi
+    done <<< "$sync_output"
+    if (( sync_status == 0 )) && [[ -n "$target" ]]; then
+        highest=$target
+    elif (( sync_status != 0 )); then
+        warn "Could not synchronize playcounts for $player"
+        # A partial write may have raised one destination. Read again so the
+        # snapshot reflects the highest value actually available afterward.
         if report=$(bash "$script_dir/sync_one_playcount.sh" --report-only \
             "${skip_mpd[@]}" -- "$filepath" 2>&1); then
             while IFS= read -r line; do
@@ -127,22 +159,13 @@ while IFS="$separator" read -r player status track_id uri; do
                     break
                 fi
             done <<< "$report"
-        else
-            warn "Could not read playcounts for $player"
         fi
     fi
-
-    # Metadata queries and Last.fm lookups can take time. Do not let an older
-    # queued event overwrite nowplaying after this player has changed tracks.
-    current_state=$(metadata_value "$player" \
-        "{{status}}${separator}{{mpris:trackid}}${separator}{{xesam:url}}")
-    [[ "$current_state" == "${status}${separator}${track_id}${separator}${uri}" ]] || continue
-
-    # The first six columns are identical in both files. State files append
-    # track ID and source URL for persistent duplicate detection.
-    fields=("$artist" "$album_artist" "$title" "$album" "$highest" "$filepath")
-    write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
-        { warn "Could not update $state_file"; continue; }
-    write_record "$logs_dir/nowplaying" "${fields[@]}" ||
-        warn 'Could not update logs/nowplaying'
+    if [[ -n "$highest" ]]; then
+        fields[4]=$highest
+        write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
+            warn "Could not update $state_file"
+        write_record "$logs_dir/nowplaying" "${fields[@]}" "$player" ||
+            warn 'Could not update logs/nowplaying'
+    fi
 done

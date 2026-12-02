@@ -6,7 +6,7 @@ set -uo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: sync_one_playcount.sh [-a|--auto] [--skip-lastfm] [--skip-mpd] [MP3 filename or path]
+Usage: sync_one_playcount.sh [-a|--auto] [--increment] [--skip-lastfm] [--skip-mpd] [MP3 filename or path]
        sync_one_playcount.sh [-a|--auto] [-j N] [-d DIR | -A] [--skip-lastfm] [--skip-mpd]
        sync_one_playcount.sh -h|--help
 
@@ -17,6 +17,9 @@ excluded. Show each available value and the highest. Last.fm is read only.
 Options:
   -a, --auto   Write the highest count to both MP3 tags and, unless skipped,
                the MPD sticker without asking. If no count exists, nothing is written.
+  --increment  For one song, add 1 to the highest count before writing unless
+               the last player in logs/nowplaying matches NOINCREMENT.
+               Requires a matching watcher record; unavailable in bulk mode.
   -d, --dir DIR  Process MP3 files recursively in a directory under MUSIC_DIR.
   -A, --all    Process every MP3 listed in the MPD library.
   -j, --jobs N  Run up to N songs concurrently in bulk mode. By default,
@@ -46,6 +49,7 @@ Examples:
   sync_one_playcount.sh
   sync_one_playcount.sh 'Artist/Album/song.mp3'
   sync_one_playcount.sh --auto 'Artist/Album/song.mp3'
+  sync_one_playcount.sh --increment --auto 'Artist/Album/song.mp3'
   sync_one_playcount.sh --dir 'Artist/Album' --auto
   sync_one_playcount.sh --skip-mpd --dir 'Artist/Album' --auto
   sync_one_playcount.sh --all --skip-lastfm --jobs 4
@@ -62,6 +66,7 @@ auto_sync=false
 report_only=false
 skip_lastfm=false
 skip_mpd=false
+increment=false
 requested_file=''
 requested_dir=''
 selection_mode=single
@@ -73,6 +78,7 @@ while (( $# > 0 )); do
         --report-only) report_only=true ;;
         --skip-lastfm) skip_lastfm=true ;;
         --skip-mpd) skip_mpd=true ;;
+        --increment) increment=true ;;
         -A|--all)
             [[ "$selection_mode" == single ]] || die '--all and --dir cannot be combined'
             selection_mode=all
@@ -112,6 +118,9 @@ done
 if [[ "$selection_mode" != single && -n "$requested_file" ]]; then
     die 'A filename cannot be combined with --dir or --all'
 fi
+if [[ "$increment" == true && "$selection_mode" != single ]]; then
+    die '--increment is only valid for one song'
+fi
 if [[ "$skip_mpd" == true ]]; then
     [[ "$selection_mode" != all ]] || die '--all requires MPD and cannot be combined with --skip-mpd'
     [[ "$selection_mode" != single || -n "$requested_file" ]] ||
@@ -135,15 +144,20 @@ fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 config_file="$script_dir/sync_one_playcount.env"
 [[ -f "$config_file" ]] || die "Missing $config_file (copy sync_one_playcount.env.example and configure it)"
+# shellcheck source=sync_one_playcount.env.example
 source "$config_file"
 
 : "${MPD_HOST:=localhost}"
 : "${LASTFM_API_KEY:=}"
 : "${LASTFMUSERNAME:=}"
+: "${NOINCREMENT:=}"
 
 for command_name in mid3v2 realpath; do
     command -v "$command_name" >/dev/null 2>&1 || die "Required command missing: $command_name"
 done
+if [[ "$increment" == true ]]; then
+    command -v cut >/dev/null 2>&1 || die 'Required command missing: cut'
+fi
 if [[ "$skip_mpd" == false ]]; then
     command -v mpc >/dev/null 2>&1 || die 'Required command missing: mpc'
 fi
@@ -459,17 +473,51 @@ fi
 highest=$((10#$highest))
 printf '\nHighest: %s (from %s)\n' "$highest" "${highest_sources[*]}"
 
+sync_count=$highest
+if [[ "$increment" == true ]]; then
+    nowplaying_file="$script_dir/logs/nowplaying"
+    [[ -r "$nowplaying_file" ]] || die '--increment requires a readable logs/nowplaying record'
+    IFS= read -r nowplaying_row < "$nowplaying_file" ||
+        die 'Could not read logs/nowplaying'
+    # The watcher writes the original six TSV fields followed by player name.
+    # Read from one snapshot so concurrent atomic replacements cannot mix rows.
+    logged_file=$(cut -f6 <<< "$nowplaying_row")
+    logged_player=$(cut -f7 <<< "$nowplaying_row")
+    [[ -n "$logged_player" && "$logged_player" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+        die 'logs/nowplaying has no valid player name; run watch_mpris.sh first'
+    [[ "$logged_file" == "$full_file" ]] ||
+        die 'logs/nowplaying is for a different file; no changes made'
+
+    excluded=false
+    IFS=, read -r -a noincrement_patterns <<< "$NOINCREMENT"
+    for pattern in "${noincrement_patterns[@]}"; do
+        pattern=${pattern//[[:space:]]/}
+        [[ -n "$pattern" ]] || continue
+        pattern=${pattern,,}
+        if [[ "${logged_player,,}" == *${pattern}* ]]; then
+            excluded=true
+            break
+        fi
+    done
+    if [[ "$excluded" == true ]]; then
+        printf 'NOINCREMENT matches %s; target remains %s.\n' "$logged_player" "$sync_count"
+    else
+        sync_count=$((highest + 1))
+        printf 'Incrementing for %s; target: %s.\n' "$logged_player" "$sync_count"
+    fi
+fi
+
 if [[ "$report_only" == true ]]; then
     printf 'Read-only report; no changes made.\n'
     exit 0
 elif [[ "$auto_sync" == true ]]; then
-    printf 'Auto mode: synchronizing to %s.\n' "$highest"
+    printf 'Auto mode: synchronizing to %s.\n' "$sync_count"
 else
     answer=''
     if [[ "$skip_mpd" == true ]]; then
-        read -r -p "Write $highest to both MP3 tags? [y/N] " answer || true
+        read -r -p "Write $sync_count to both MP3 tags? [y/N] " answer || true
     else
-        read -r -p "Write $highest to MPD playCount and both MP3 tags? [y/N] " answer || true
+        read -r -p "Write $sync_count to MPD playCount and both MP3 tags? [y/N] " answer || true
     fi
     case "$answer" in
         y|Y|yes|YES|Yes) ;;
@@ -482,20 +530,20 @@ failed=0
 # the other, report the partial failure, and return a nonzero exit status.
 # mid3v2 replaces both TXXX frames in one call, avoiding a half-updated file.
 if [[ "$skip_mpd" == false ]]; then
-    if ! mpc --host "$MPD_HOST" sticker "$mpd_file" set playCount "$highest" >/dev/null; then
+    if ! mpc --host "$MPD_HOST" sticker "$mpd_file" set playCount "$sync_count" >/dev/null; then
         warn "Could not update MPD playCount sticker"
         failed=1
     else
-        sticker_playcount=$highest
+        sticker_playcount=$sync_count
         printf 'Updated MPD sticker playCount: %s\n' "$sticker_playcount"
     fi
 fi
-if ! mid3v2 --TXXX "FMPS_PLAYCOUNT:$highest" --TXXX "PLAYCOUNT:$highest" "$full_file"; then
+if ! mid3v2 --TXXX "FMPS_PLAYCOUNT:$sync_count" --TXXX "PLAYCOUNT:$sync_count" "$full_file"; then
     warn "Could not update MP3 playcount tags"
     failed=1
 else
-    mp3_FMPS_playcount=$highest
-    mp3_playcount=$highest
+    mp3_FMPS_playcount=$sync_count
+    mp3_playcount=$sync_count
     printf 'Updated MP3 FMPS_PLAYCOUNT: %s\nUpdated MP3 PLAYCOUNT: %s\n' \
         "$mp3_FMPS_playcount" "$mp3_playcount"
 fi

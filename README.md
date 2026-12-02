@@ -18,53 +18,54 @@ The second script, `watch_mpris.sh`, uses [`playerctl`](https://github.com/altde
 
 Me? I'm giving `last.fm` the US$5 for one month and synchronizing playcounts with my whole library.  And then because I'll have that data *here*, in ways *I* control, they won't get a single byte or nickel more from me.
 
+I encourage you to use this repository to do the same.
+
 A last note: I'd been working on something *far* more extensive that is now completely dead in the water. I saw the notice from last.fm the day after it was put in place.  While this is built upon and adapted from code I originally hand-wrote, it's been extensively modified by an AI tool to be these standalone scripts (and back into BASH from where I'd been using Python). **That said**, the use of this tool in no way, shape, or form requires the further use of AI/ML tools, and that's on purpose. 
 
 - Steven
 
-# Synchronize Playcounts
+# Usage
 
-`sync_one_playcount.sh` compares the MPD `playCount` sticker, the MP3's
-`FMPS_PLAYCOUNT` and `PLAYCOUNT` tags, and the Last.fm user's playcount. When
-you confirm a write (or pass `--auto`), it copies the highest valid count to
-both MP3 tags and, when enabled, the MPD sticker. Last.fm is read only.
+Copy `sync_one_playcount.env.example` to `sync_one_playcount.env` and set
+`MUSIC_DIR`. Set `MPD_HOST` and Last.fm credentials if used. The real env file
+is ignored by Git.
 
-Copy `sync_one_playcount.env.example` to `sync_one_playcount.env` beside the
-script and set `MUSIC_DIR`. Set `MPD_HOST` if you use MPD. Set the Last.fm API
-key and username if you want Last.fm lookups; otherwise use `--skip-lastfm`.
+Dependencies: Bash, `mid3v2`, `realpath`; `mpc` for MPD; `exiftool`, `jq`, and
+`curl` for Last.fm; `find` for directory scans; `playerctl`, Python 3, `cut`,
+and `mktemp` for the watcher.
+
+## sync_one_playcount.sh
+
+Compares MPD stickers, two MP3 playcount tags, and Last.fm, then writes the
+highest valid count to local destinations after confirmation. `--auto` skips
+confirmation; `--dir` scans recursively and `--all` scans MPD's library.
+
+```bash
+./sync_one_playcount.sh 'Artist/Album/song.mp3'
+./sync_one_playcount.sh --dir 'Artist/Album' --auto
+./sync_one_playcount.sh --skip-mpd --skip-lastfm --auto 'Artist/Album/song.mp3'
+```
+
+For a single song, `--increment` adds one unless the matching player in
+`logs/nowplaying` matches `NOINCREMENT`; it requires the same filepath in that
+record. With `--skip-mpd`, your player must pick up updated MP3 tags itself.
 Run `./sync_one_playcount.sh --help` for all options.
 
-If you do not use MPD, pass `--skip-mpd` with an MP3 path or `--dir DIR`. This
-skips all MPD reads and writes. Your music player must pick up the updated MP3
-tags on its own; this script does not update that player's library or playcount
-database.
+## watch_mpris.sh
 
-# Watch MPRIS players
+```bash
+./watch_mpris.sh
+```
 
-Run `./watch_mpris.sh` to follow all MPRIS players through `playerctl`. It
-records each new playing track in `logs/PLAYERNAME` and updates
-`logs/nowplaying` with the latest qualifying track from any player. The watcher
-only reads playcounts; it does not increment them or change MP3 tags.
+Follows all MPRIS players and calls the synchronizer with `--increment --auto`
+for local MP3s. `NOTRACK` ignores matching players; players matching
+`NOINCREMENT` sync without adding one. Both accept comma-separated,
+case-insensitive wildcard fragments.
 
-Set `NOTRACK` in `sync_one_playcount.env` to a comma-separated list of
-case-insensitive wildcard fragments. Any matching player is ignored, including
-players that appear after the watcher starts. Empty entries are ignored. The
-watcher applies these patterns to the player names in playerctl's output.
-
-The log files contain one tab-separated line. The first six columns are
-artist, album artist, title, album, highest valid playcount, and absolute file
-path, in that order. Per-player files append the MPRIS track ID and source URL
-as columns seven and eight so the watcher can recognize the same track after
-a restart. Tabs and line breaks in metadata are replaced with spaces. The
-playcount and file path are empty when the track is not a local MP3 in
-`MUSIC_DIR` or no valid count was found. Only local `file://` URLs yield a file
-path; streams can still update the title and artist fields.
-
-`playerctl`, Python 3, and the dependencies used by `sync_one_playcount.sh`
-must be installed. The watcher reads MPD stickers when MPD is reachable and
-otherwise skips MPD. It reads Last.fm if configured. Since MPRIS does not
-provide a completed-play event, a track change here does not prove that a song
-was played through.
+Tab-separated `logs/PLAYERNAME` and `logs/nowplaying` record artist, album
+artist, title, album, highest playcount, and filepath. `nowplaying` adds the
+player name; per-player files add the MPRIS track ID and URL. Streams have no
+local count. A track change does not prove a complete play.
 
 ## Extensive AI/LLM Use
 

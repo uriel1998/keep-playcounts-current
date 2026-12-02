@@ -7,6 +7,8 @@ repository state.
 
 ### Added
 
+- Optional `--increment` for single-song synchronization, with `NOINCREMENT`
+  wildcard exclusions based on the last player recorded by the MPRIS watcher.
 - MPRIS watcher that records each player's latest track and a shared
   `logs/nowplaying` snapshot, with wildcard exclusions from `NOTRACK`.
 - Standalone Bash script to compare MPD `playCount` stickers, MP3
@@ -21,6 +23,11 @@ repository state.
 
 ### Changed
 
+- The watcher now calls the synchronizer for local MP3 track changes and logs
+  the resulting count. `logs/nowplaying` includes the player name for
+  `NOINCREMENT` matching; the first six columns remain the same.
+- The README now has concise setup, dependency, and usage instructions for
+  both scripts.
 - Bulk writes check MPD connectivity before changing files when MPD is in use.
   Worker failures are reported while the remaining songs continue.
 - Command requirements depend on the selected modes, so MPD and Last.fm tools
