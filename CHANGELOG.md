@@ -23,6 +23,14 @@ repository state.
 
 ### Changed
 
+- `--increment` starts a track at 1 when no source has a count, unless its
+  player matches `NOINCREMENT`.
+- Preserve unusual file paths in watcher logs with reversible percent escapes,
+  and retry a track change when a log write fails.
+- Accept count tags with whitespace-only continuation lines while rejecting
+  non-spacing continuation text.
+- Preserve line breaks in metadata used for Last.fm lookups, and stop bulk
+  directory scans when `find` fails.
 - The watcher now calls the synchronizer for local MP3 track changes and logs
   the resulting count. `logs/nowplaying` includes the player name for
   `NOINCREMENT` matching; the first six columns remain the same.

@@ -48,7 +48,8 @@ confirmation; `--dir` scans recursively and `--all` scans MPD's library.
 
 For a single song, `--increment` adds one unless the matching player in
 `logs/nowplaying` matches `NOINCREMENT`; it requires the same filepath in that
-record. With `--skip-mpd`, your player must pick up updated MP3 tags itself.
+record. If no count exists, it starts at 1 for players that increment. With
+`--skip-mpd`, your player must pick up updated MP3 tags itself.
 Run `./sync_one_playcount.sh --help` for all options.
 
 ## watch_mpris.sh
@@ -65,7 +66,9 @@ case-insensitive wildcard fragments.
 Tab-separated `logs/PLAYERNAME` and `logs/nowplaying` record artist, album
 artist, title, album, highest playcount, and filepath. `nowplaying` adds the
 player name; per-player files add the MPRIS track ID and URL. Streams have no
-local count. A track change does not prove a complete play.
+local count. Percent signs and control characters in logged filepaths use
+percent escapes so tab-separated rows stay intact. A track change does not
+prove a complete play.
 
 ## Extensive AI/LLM Use
 

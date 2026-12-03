@@ -16,9 +16,11 @@ excluded. Show each available value and the highest. Last.fm is read only.
 
 Options:
   -a, --auto   Write the highest count to both MP3 tags and, unless skipped,
-               the MPD sticker without asking. If no count exists, nothing is written.
+               the MPD sticker without asking. With --increment, a first play
+               may start at 1; otherwise no count means nothing is written.
   --increment  For one song, add 1 to the highest count before writing unless
-               the last player in logs/nowplaying matches NOINCREMENT.
+               the last player in logs/nowplaying matches NOINCREMENT. Start
+               at 1 when no count exists and the player is not excluded.
                Requires a matching watcher record; unavailable in bulk mode.
   -d, --dir DIR  Process MP3 files recursively in a directory under MUSIC_DIR.
   -A, --all    Process every MP3 listed in the MPD library.
@@ -177,7 +179,7 @@ music_dir=$(realpath -e -- "$MUSIC_DIR") || die "Music directory does not exist:
 # write to temporary logs; the parent prints each completed log as one block
 # so parallel output cannot mix different songs together.
 run_bulk() {
-    local directory candidate listing answer cores jobs total launched completed failed
+    local directory candidate listing answer cores jobs total launched completed failed find_list
     local track output_file child_pid finished_pid result
     local -a tracks=() worker_options=()
     local -A outputs=() paths=()
@@ -197,9 +199,18 @@ run_bulk() {
         [[ "$directory" == "$music_dir" || "$directory" == "$music_dir/"* ]] ||
             die "Directory must be inside MUSIC_DIR: $requested_dir"
         # NUL separators preserve spaces and shell punctuation in filenames.
+        # Capture find's exit status before starting workers: process
+        # substitution would silently turn an incomplete scan into success.
+        find_list=$(mktemp "${TMPDIR:-/tmp}/sync-one-find.XXXXXX") ||
+            die 'Could not create a temporary file for the directory scan'
+        if ! find "$directory" -type f -iname '*.mp3' -print0 > "$find_list"; then
+            rm -f -- "$find_list"
+            die 'Could not scan the selected directory completely'
+        fi
         while IFS= read -r -d '' track; do
             tracks+=("$track")
-        done < <(find "$directory" -type f -iname '*.mp3' -print0)
+        done < "$find_list"
+        rm -f -- "$find_list"
     else
         # --all means MPD's own catalog, not merely the files currently on disk.
         # MPD returns one URI per line. Missing local files are reported by the
@@ -319,6 +330,16 @@ valid_count() {
     # Bash arithmetic is signed; a small bound also excludes corrupt metadata.
     [[ "$1" =~ ^[0-9]+$ && ${#1} -le 18 ]]
 }
+encode_log_path() {
+    # Keep TSV rows intact while retaining a reversible path for unusual names.
+    local value=$1
+    value=${value//%/%25}
+    value=${value//$'\t'/%09}
+    value=${value//$'\n'/%0A}
+    value=${value//$'\r'/%0D}
+    value=${value//$'\x1f'/%1F}
+    printf '%s' "$value"
+}
 show_count() {
     # Missing and zero are distinct: an explicit zero is a known count.
     local label=$1 value=$2
@@ -344,14 +365,44 @@ fi
 mp3_FMPS_playcount=''
 mp3_playcount=''
 tag_listing=$(mid3v2 -l "$full_file" 2>/dev/null) || die "Could not read MP3 ID3 tags: $full_file"
+spacing_only() {
+    local remaining=$1 spacing
+    remaining=${remaining//[[:space:]]/}
+    # UTF-8 byte sequences work even under LC_ALL=C, where Bash does not
+    # expand \u escapes and its [[:space:]] class is ASCII-only. Include
+    # Unicode whitespace and common zero-width spacing characters.
+    for spacing in $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80' \
+        $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' \
+        $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' \
+        $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\x8b' \
+        $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' \
+        $'\xe2\x81\x9f' $'\xe2\x81\xa0' $'\xe3\x80\x80' $'\xef\xbb\xbf'; do
+        remaining=${remaining//"$spacing"/}
+    done
+    [[ -z "$remaining" ]]
+}
+last_count_frame=''
 while IFS= read -r tag_line; do
+    if [[ "$tag_line" != [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]=* ]]; then
+        # mid3v2 prints an embedded newline as a continuation line. A count
+        # like "4<newline>bad" is invalid, even though its first line is 4.
+        # Blank separator lines do not change the numeric value.
+        if [[ -n "$last_count_frame" ]]; then
+            if ! spacing_only "$tag_line"; then
+                printf -v "$last_count_frame" '%s' ''
+                last_count_frame=''
+            fi
+        fi
+        continue
+    fi
+    last_count_frame=''
     [[ "$tag_line" == TXXX=*=* ]] || continue
     tag_name=${tag_line#TXXX=}
     tag_value=${tag_name#*=}
     tag_name=${tag_name%%=*}
     case "${tag_name^^}" in
-        FMPS_PLAYCOUNT) mp3_FMPS_playcount=$tag_value ;;
-        PLAYCOUNT)      mp3_playcount=$tag_value ;;
+        FMPS_PLAYCOUNT) mp3_FMPS_playcount=$tag_value; last_count_frame=mp3_FMPS_playcount ;;
+        PLAYCOUNT)      mp3_playcount=$tag_value; last_count_frame=mp3_playcount ;;
     esac
 done <<< "$tag_listing"
 
@@ -399,8 +450,9 @@ elif [[ -n "$LASTFM_API_KEY" && -n "$LASTFMUSERNAME" ]]; then
     # lookup order. Artist/title comes from file tags, with MPD as fallback.
     file_json=$(exiftool -json -s -- "$full_file" 2>/dev/null) || file_json=''
     if [[ -n "$file_json" ]]; then
-        track_fields=$(jq -r '.[0] | to_entries | map({key:(.key | ascii_downcase | gsub("[^a-z0-9]"; "")), value:.value}) | from_entries | [.artist // "", .band // .albumartist // "", .title // "", .musicbrainzworkid // .musicbrainztrackid // "", .musicbrainzreleasetrackid // ""] | .[]' <<< "$file_json" 2>/dev/null) || track_fields=''
-        mapfile -t fields <<< "$track_fields"
+        # NUL separators keep embedded line breaks in tag values from shifting
+        # the artist, title, and MBID fields.
+        mapfile -d '' -t fields < <(jq -j '.[0] | to_entries | map({key:(.key | ascii_downcase | gsub("[^a-z0-9]"; "")), value:.value}) | from_entries | [.artist // "", .band // .albumartist // "", .title // "", .musicbrainzworkid // .musicbrainztrackid // "", .musicbrainzreleasetrackid // ""] | .[] | tostring + "\u0000"' <<< "$file_json" 2>/dev/null)
         artist=${fields[0]:-}
         albumartist=${fields[1]:-}
         title=${fields[2]:-}
@@ -408,14 +460,15 @@ elif [[ -n "$LASTFM_API_KEY" && -n "$LASTFMUSERNAME" ]]; then
         mbid_release_track=${fields[4]:-}
     fi
     if [[ "$skip_mpd" == false && ( -z "$artist" || -z "$title" ) ]]; then
-        mpd_metadata=$(mpc --host "$MPD_HOST" --format '%artist%§%albumartist%§%title%' \
-            find filename "$mpd_file" 2>/dev/null) || mpd_metadata=''
-        if [[ -n "$mpd_metadata" ]]; then
-            IFS='§' read -r mpd_artist mpd_albumartist mpd_title <<< "${mpd_metadata%%$'\n'*}"
-            artist=${artist:-$mpd_artist}
-            albumartist=${albumartist:-$mpd_albumartist}
-            title=${title:-$mpd_title}
-        fi
+        mpd_artist=$(mpc --host "$MPD_HOST" --format '%artist%' \
+            find filename "$mpd_file" 2>/dev/null) || mpd_artist=''
+        mpd_albumartist=$(mpc --host "$MPD_HOST" --format '%albumartist%' \
+            find filename "$mpd_file" 2>/dev/null) || mpd_albumartist=''
+        mpd_title=$(mpc --host "$MPD_HOST" --format '%title%' \
+            find filename "$mpd_file" 2>/dev/null) || mpd_title=''
+        artist=${artist:-$mpd_artist}
+        albumartist=${albumartist:-$mpd_albumartist}
+        title=${title:-$mpd_title}
     fi
     lastfm_lookup mbid "$mbid_track" ||
     lastfm_lookup mbid "$mbid_release_track" ||
@@ -465,13 +518,12 @@ for source in sticker_playcount mp3_FMPS_playcount mp3_playcount lastfm_playcoun
 done
 
 if [[ -z "$highest" ]]; then
-    # No known value means there is nothing safe to propagate. In particular,
-    # do not fabricate a zero and overwrite any destination with it.
-    printf '\nHighest: none found; nothing to synchronize.\n'
-    exit 0
+    printf '\nHighest: none found.\n'
+    [[ "$increment" == true ]] || { printf 'Nothing to synchronize.\n'; exit 0; }
+else
+    highest=$((10#$highest))
+    printf '\nHighest: %s (from %s)\n' "$highest" "${highest_sources[*]}"
 fi
-highest=$((10#$highest))
-printf '\nHighest: %s (from %s)\n' "$highest" "${highest_sources[*]}"
 
 sync_count=$highest
 if [[ "$increment" == true ]]; then
@@ -485,7 +537,7 @@ if [[ "$increment" == true ]]; then
     logged_player=$(cut -f7 <<< "$nowplaying_row")
     [[ -n "$logged_player" && "$logged_player" =~ ^[A-Za-z0-9_.-]+$ ]] ||
         die 'logs/nowplaying has no valid player name; run watch_mpris.sh first'
-    [[ "$logged_file" == "$full_file" ]] ||
+    [[ "$logged_file" == "$(encode_log_path "$full_file")" ]] ||
         die 'logs/nowplaying is for a different file; no changes made'
 
     excluded=false
@@ -500,9 +552,10 @@ if [[ "$increment" == true ]]; then
         fi
     done
     if [[ "$excluded" == true ]]; then
+        [[ -n "$highest" ]] || { printf 'NOINCREMENT matches %s; nothing to synchronize.\n' "$logged_player"; exit 0; }
         printf 'NOINCREMENT matches %s; target remains %s.\n' "$logged_player" "$sync_count"
     else
-        sync_count=$((highest + 1))
+        sync_count=$(( ${highest:-0} + 1 ))
         printf 'Incrementing for %s; target: %s.\n' "$logged_player" "$sync_count"
     fi
 fi

@@ -64,6 +64,15 @@ clean_field() {
     value=${value//$'\x1f'/ }
     printf '%s' "$value"
 }
+encode_log_path() {
+    local value=$1
+    value=${value//%/%25}
+    value=${value//$'\t'/%09}
+    value=${value//$'\n'/%0A}
+    value=${value//$'\r'/%0D}
+    value=${value//$'\x1f'/%1F}
+    printf '%s' "$value"
+}
 
 # Atomic rename prevents readers from seeing half-written TSV records.
 write_record() {
@@ -80,7 +89,7 @@ write_record() {
         shift
     done
     printf '\n' >> "$tmp" || { rm -f -- "$tmp"; return 1; }
-    mv -f -- "$tmp" "$destination"
+    mv -f -- "$tmp" "$destination" || { rm -f -- "$tmp"; return 1; }
 }
 
 skip_mpd=()
@@ -116,7 +125,8 @@ while IFS="$separator" read -r player status track_id uri; do
     if [[ -n "$filepath" ]]; then
         filepath=$(realpath -e -- "$filepath" 2>/dev/null) || filepath=''
     fi
-    filepath=$(clean_field "$filepath")
+    raw_filepath=$filepath
+    filepath=$(encode_log_path "$raw_filepath")
 
     # Metadata queries can take time. Do not let an older
     # queued event overwrite nowplaying after this player has changed tracks.
@@ -127,14 +137,14 @@ while IFS="$separator" read -r player status track_id uri; do
     # The first six columns are identical in both files. State files append
     # track ID and source URL for persistent duplicate detection.
     fields=("$artist" "$album_artist" "$title" "$album" '' "$filepath")
-    write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
-        { warn "Could not update $state_file"; continue; }
     write_record "$logs_dir/nowplaying" "${fields[@]}" "$player" ||
         { warn 'Could not update logs/nowplaying'; continue; }
+    write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
+        { warn "Could not update $state_file"; continue; }
 
-    [[ "$filepath" == "$music_dir/"* && "${filepath,,}" == *.mp3 ]] || continue
+    [[ "$raw_filepath" == "$music_dir/"* && "${raw_filepath,,}" == *.mp3 ]] || continue
     sync_output=$(bash "$script_dir/sync_one_playcount.sh" --increment --auto \
-        "${skip_mpd[@]}" -- "$filepath" 2>&1)
+        "${skip_mpd[@]}" -- "$raw_filepath" 2>&1)
     sync_status=$?
     highest=''
     target=''
@@ -152,7 +162,7 @@ while IFS="$separator" read -r player status track_id uri; do
         # A partial write may have raised one destination. Read again so the
         # snapshot reflects the highest value actually available afterward.
         if report=$(bash "$script_dir/sync_one_playcount.sh" --report-only \
-            "${skip_mpd[@]}" -- "$filepath" 2>&1); then
+            "${skip_mpd[@]}" -- "$raw_filepath" 2>&1); then
             while IFS= read -r line; do
                 if [[ "$line" =~ ^Highest:\ ([0-9]+)\ \(from\  ]]; then
                     highest=${BASH_REMATCH[1]}
