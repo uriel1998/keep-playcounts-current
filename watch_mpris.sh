@@ -7,6 +7,26 @@ umask 077
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
 
+usage() {
+    cat <<'EOF'
+Usage: watch_mpris.sh [--loud]
+
+Follow MPRIS track changes, record each player's latest track in logs/, and
+synchronize local MP3 playcounts. With --loud, print track changes and the
+synchronizer's output to stdout. Without it, only errors and warnings print.
+EOF
+}
+
+loud=false
+while (( $# > 0 )); do
+    case "$1" in
+        --loud) loud=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "Unknown option: $1 (use --help for usage)" ;;
+    esac
+    shift
+done
+
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
 config_file="$script_dir/sync_one_playcount.env"
 [[ -f "$config_file" ]] || die "Missing $config_file"
@@ -18,7 +38,7 @@ source "$config_file"
 music_dir=$(realpath -e -- "$MUSIC_DIR") || die 'MUSIC_DIR does not exist'
 [[ -d "$music_dir" ]] || die 'MUSIC_DIR is not a directory'
 
-for command_name in playerctl python3 realpath mktemp cut; do
+for command_name in playerctl python3 realpath mktemp cut setsid; do
     command -v "$command_name" >/dev/null 2>&1 || die "Required command missing: $command_name"
 done
 [[ -f "$script_dir/sync_one_playcount.sh" ]] || die 'sync_one_playcount.sh is missing'
@@ -103,8 +123,23 @@ fi
 # followed format. Artist and album fields are queried after the event.
 separator=$'\x1f'
 follow_format="{{playerName}}${separator}{{status}}${separator}{{mpris:trackid}}${separator}{{xesam:url}}"
-playerctl --all-players --follow metadata --format "$follow_format" |
-while IFS="$separator" read -r player status track_id uri; do
+follow_pid=''
+follow_fd=''
+stop_follower() {
+    trap - INT TERM EXIT
+    [[ -z "$follow_pid" ]] || kill -TERM -- "-$follow_pid" 2>/dev/null ||
+        { [[ -z "$follow_pid" ]] || kill "$follow_pid" 2>/dev/null || true; }
+    [[ -z "$follow_fd" ]] || exec {follow_fd}<&-
+    [[ -z "$follow_pid" ]] || wait "$follow_pid" 2>/dev/null || true
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap stop_follower EXIT
+
+# Keep the read loop in this shell so its signal traps can stop the follower.
+exec {follow_fd}< <(exec setsid --wait playerctl --all-players --follow metadata --format "$follow_format")
+follow_pid=$!
+while IFS="$separator" read -r -u "$follow_fd" player status track_id uri; do
     [[ "$status" == Playing && -n "$track_id" ]] || continue
     [[ "$player" =~ ^[A-Za-z0-9_.-]+$ && "$player" != . &&
        "$player" != .. && "$player" != nowplaying ]] || continue
@@ -141,11 +176,19 @@ while IFS="$separator" read -r player status track_id uri; do
         { warn 'Could not update logs/nowplaying'; continue; }
     write_record "$state_file" "${fields[@]}" "$track_id" "$uri" ||
         { warn "Could not update $state_file"; continue; }
+    if [[ "$loud" == true ]]; then
+        printf 'Now playing [%s]: %s — %s' "$player" "$artist" "$title"
+        [[ -z "$filepath" ]] || printf ' (%s)' "$filepath"
+        printf '\n'
+    fi
 
     [[ "$raw_filepath" == "$music_dir/"* && "${raw_filepath,,}" == *.mp3 ]] || continue
     sync_output=$(bash "$script_dir/sync_one_playcount.sh" --increment --auto \
         "${skip_mpd[@]}" -- "$raw_filepath" 2>&1)
     sync_status=$?
+    if [[ "$loud" == true && -n "$sync_output" ]]; then
+        printf '%s\n' "$sync_output"
+    fi
     highest=''
     target=''
     while IFS= read -r line; do
@@ -179,3 +222,4 @@ while IFS="$separator" read -r player status track_id uri; do
             warn 'Could not update logs/nowplaying'
     fi
 done
+wait "$follow_pid"

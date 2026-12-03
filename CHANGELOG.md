@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- `watch_mpris.sh --loud` prints tracked changes and synchronizer output to
+  stdout.
+
+### Fixed
+
+- In progress: make Ctrl-C stop the watcher and its `playerctl` process tree.
+
 ## 0.1.0 - 2026-12-02
 
 ### Added

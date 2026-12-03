@@ -36,7 +36,7 @@ is ignored by Git.
 
 Dependencies: Bash, `mid3v2`, `realpath`; `mpc` for MPD; `exiftool`, `jq`, and
 `curl` for Last.fm; `find` for directory scans; `playerctl`, Python 3, `cut`,
-and `mktemp` for the watcher.
+`mktemp`, and `setsid` for the watcher.
 
 ## sync_one_playcount.sh
 
@@ -60,12 +60,15 @@ Run `./sync_one_playcount.sh --help` for all options.
 
 ```bash
 ./watch_mpris.sh
+./watch_mpris.sh --loud
 ```
 
 Follows all MPRIS players and calls the synchronizer with `--increment --auto`
 for local MP3s. `NOTRACK` ignores matching players; players matching
 `NOINCREMENT` sync without adding one. Both accept comma-separated,
-case-insensitive wildcard fragments.
+case-insensitive wildcard fragments. `--loud` prints each recorded track
+change and the synchronizer's output to stdout. Press Ctrl-C to stop a
+foreground watcher.
 
 Tab-separated `logs/PLAYERNAME` and `logs/nowplaying` record artist, album
 artist, title, album, highest playcount, and filepath. `nowplaying` adds the
@@ -92,12 +95,17 @@ the script's actual absolute path. Keep `watch_mpris.sh`,
 `sync_one_playcount.sh`, and `sync_one_playcount.env` together; the service
 creates `logs/` beside them when it receives track changes. Run the service
 from a login session whose user D-Bus can see your MPRIS players. To check its
-status and output:
+status and output (add `--loud` to `ExecStart` to include track updates in the
+journal):
 
 ```bash
 systemctl --user status watch_mpris.service
 journalctl --user -u watch_mpris.service -f
 ```
+
+## Known Bugs
+
+You may have to kill the watcher process manually using `kill` or `pkill`. Still working on this.
 
 ## License
 
