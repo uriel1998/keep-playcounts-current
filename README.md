@@ -2,7 +2,11 @@
 
 # Why This Exists
 
-When last.fm suddenly decided to charge for hobbyist API access, requiring either users to get Pro or *force the developers to go pro and share their API key* (which I'm betting will quickly hit rate limits and force users to pay).
+In a nice holiday present of enshittification, last.fm suddenly decided to charge for API access for ANY project, no matter if it was hobbyist, FOSS, commercial, or otherwise.  Their policy now requires users to get Pro or *forces the developers to go pro and share their API key* (which I'm betting will quickly hit rate limits and force users to pay).
+
+![header](https://i.imgur.com/1dmL2Yv.jpeg)
+
+(Image adapted from [Novaskin](https://minecraft.novaskin.me/wallpapers/run2) and my personal Minecraft skin)
 
 On one hand, I understand that last.fm has to make money to pay for itself. On the other hand, that service is *absolutely worthless* without the data we have given it.
 
@@ -69,6 +73,36 @@ player name; per-player files add the MPRIS track ID and URL. Streams have no
 local count. Percent signs and control characters in logged filepaths use
 percent escapes so tab-separated rows stay intact. A track change does not
 prove a complete play.
+
+### Run as a systemd user service
+
+The example unit starts the watcher when your user service manager starts and
+restarts it if it exits. Install it under your user account, without `sudo`:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp watch_mpris.service.example ~/.config/systemd/user/watch_mpris.service
+${EDITOR:-nano} ~/.config/systemd/user/watch_mpris.service
+systemctl --user daemon-reload
+systemctl --user enable --now watch_mpris.service
+```
+
+In the editor, replace `/absolute/path/to/watch_mpris.sh` in `ExecStart` with
+the script's actual absolute path. Keep `watch_mpris.sh`,
+`sync_one_playcount.sh`, and `sync_one_playcount.env` together; the service
+creates `logs/` beside them when it receives track changes. Run the service
+from a login session whose user D-Bus can see your MPRIS players. To check its
+status and output:
+
+```bash
+systemctl --user status watch_mpris.service
+journalctl --user -u watch_mpris.service -f
+```
+
+## License
+
+The source code and example service unit are available under the [0BSD
+license](LICENSE). Images and linked artwork are not covered by this license.
 
 ## Extensive AI/LLM Use
 

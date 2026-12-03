@@ -1,0 +1,12 @@
+[Unit]
+Description=Follow MPRIS players and synchronize MP3 playcounts
+
+[Service]
+Type=simple
+# Replace this path with the absolute path to watch_mpris.sh.
+ExecStart=/usr/bin/bash "/absolute/path/to/watch_mpris.sh"
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

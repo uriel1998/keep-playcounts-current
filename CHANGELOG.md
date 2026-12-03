@@ -1,12 +1,15 @@
 # Changelog
 
-This project has not tagged a release yet. Changes below describe the current
-repository state.
-
 ## Unreleased
+
+## 0.1.0 - 2026-12-02
 
 ### Added
 
+- Example systemd user service and README installation instructions for the
+  MPRIS watcher.
+- 0BSD license for the source code and example service unit.
+- README header artwork and updated project introduction.
 - Optional `--increment` for single-song synchronization, with `NOINCREMENT`
   wildcard exclusions based on the last player recorded by the MPRIS watcher.
 - MPRIS watcher that records each player's latest track and a shared
