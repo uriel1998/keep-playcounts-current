@@ -103,10 +103,6 @@ systemctl --user status watch_mpris.service
 journalctl --user -u watch_mpris.service -f
 ```
 
-## Known Bugs
-
-You may have to kill the watcher process manually using `kill` or `pkill`. Still working on this.
-
 ## License
 
 The source code and example service unit are available under the [0BSD

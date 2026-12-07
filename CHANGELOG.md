@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- In progress: make Ctrl-C stop the watcher and its `playerctl` process tree.
+- Ctrl-C stops the foreground watcher and its `playerctl` process tree.
 
 ## 0.1.0 - 2026-12-02
 

@@ -124,22 +124,27 @@ fi
 separator=$'\x1f'
 follow_format="{{playerName}}${separator}{{status}}${separator}{{mpris:trackid}}${separator}{{xesam:url}}"
 follow_pid=''
-follow_fd=''
+fifo_dir=''
+fifo_path=''
 stop_follower() {
     trap - INT TERM EXIT
     [[ -z "$follow_pid" ]] || kill -TERM -- "-$follow_pid" 2>/dev/null ||
         { [[ -z "$follow_pid" ]] || kill "$follow_pid" 2>/dev/null || true; }
-    [[ -z "$follow_fd" ]] || exec {follow_fd}<&-
     [[ -z "$follow_pid" ]] || wait "$follow_pid" 2>/dev/null || true
+    [[ -z "$fifo_dir" ]] || rm -rf -- "$fifo_dir"
 }
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap stop_follower EXIT
 
-# Keep the read loop in this shell so its signal traps can stop the follower.
-exec {follow_fd}< <(exec setsid --wait playerctl --all-players --follow metadata --format "$follow_format")
+fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/watch-mpris.XXXXXX") || die 'Could not create a temporary directory for playerctl output'
+fifo_path="$fifo_dir/events"
+mkfifo -- "$fifo_path" || die 'Could not create a playerctl event pipe'
+# Start setsid as a direct background job. Its PID is the process-group ID,
+# so cleanup can terminate playerctl and any children in the same group.
+setsid --wait playerctl --all-players --follow metadata --format "$follow_format" >"$fifo_path" &
 follow_pid=$!
-while IFS="$separator" read -r -u "$follow_fd" player status track_id uri; do
+while IFS="$separator" read -r player status track_id uri; do
     [[ "$status" == Playing && -n "$track_id" ]] || continue
     [[ "$player" =~ ^[A-Za-z0-9_.-]+$ && "$player" != . &&
        "$player" != .. && "$player" != nowplaying ]] || continue
@@ -221,5 +226,6 @@ while IFS="$separator" read -r -u "$follow_fd" player status track_id uri; do
         write_record "$logs_dir/nowplaying" "${fields[@]}" "$player" ||
             warn 'Could not update logs/nowplaying'
     fi
-done
+done < "$fifo_path"
 wait "$follow_pid"
+follow_pid=''
